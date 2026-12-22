@@ -1,0 +1,5 @@
+results/
+samples/
+.snakemake/
+__pycache__/
+.DS_Store

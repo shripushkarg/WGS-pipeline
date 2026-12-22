@@ -1,0 +1,289 @@
+"""Germline WGS: paired FASTQ -> fastp -> BWA-MEM -> GATK joint calling, split by contig."""
+import pandas as pd
+from snakemake.utils import min_version
+
+min_version("8.0")
+
+configfile: "config/config.yaml"
+
+samples = pd.read_csv(config["samples"], dtype=str).set_index("sample", drop=False)
+if samples.index.duplicated().any():
+    raise ValueError("sample names must be unique")
+
+OUT = config["outdir"]
+SAMPLES = samples.index.tolist()
+KNOWN = config.get("known_sites") or []
+CONTIGS = config["contigs"]
+if not CONTIGS:
+    raise ValueError("list the contigs to call in config: contigs")
+
+REF = f"{OUT}/reference/genome.fa"
+REF_FILES = multiext(REF, "", ".fai", ".amb", ".ann", ".bwt", ".pac", ".sa") + [f"{OUT}/reference/genome.dict"]
+FINAL_BAM = f"{OUT}/bam/{{sample}}.{'recal' if KNOWN else 'markdup'}.bam"
+
+
+wildcard_constraints:
+    sample="|".join(SAMPLES),
+    kind="SNP|INDEL",
+
+
+rule all:
+    input:
+        f"{OUT}/variants/cohort.filtered.vcf.gz",
+        f"{OUT}/multiqc/multiqc_report.html",
+
+
+rule reference:
+    input:
+        config["reference"],
+    output:
+        REF_FILES,
+    log:
+        f"{OUT}/logs/reference.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        """
+        exec 2> {log}
+        case "{input}" in *.gz) gunzip -c {input} > {output[0]} ;; *) cp {input} {output[0]} ;; esac
+        samtools faidx {output[0]}
+        samtools dict {output[0]} -o {output[7]}
+        bwa index {output[0]}
+        """
+
+
+rule fastp:
+    input:
+        r1=lambda w: samples.at[w.sample, "R1"],
+        r2=lambda w: samples.at[w.sample, "R2"],
+    output:
+        r1=temp(f"{OUT}/trimmed/{{sample}}_R1.fastq.gz"),
+        r2=temp(f"{OUT}/trimmed/{{sample}}_R2.fastq.gz"),
+        json=f"{OUT}/fastp/{{sample}}.fastp.json",
+        html=f"{OUT}/fastp/{{sample}}.fastp.html",
+    threads: 4
+    log:
+        f"{OUT}/logs/fastp/{{sample}}.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "fastp -w {threads} -i {input.r1} -I {input.r2} -o {output.r1} -O {output.r2} "
+        "--detect_adapter_for_pe --length_required 36 -j {output.json} -h {output.html} 2> {log}"
+
+
+rule bwa_mem:
+    input:
+        r1=rules.fastp.output.r1,
+        r2=rules.fastp.output.r2,
+        ref=REF_FILES,
+    output:
+        temp(f"{OUT}/bam/{{sample}}.sorted.bam"),
+    params:
+        # GATK refuses BAM files without read groups.
+        rg=r"@RG\tID:{sample}\tSM:{sample}\tLB:{sample}\tPL:ILLUMINA",
+    threads: 16
+    log:
+        f"{OUT}/logs/bwa/{{sample}}.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "(bwa mem -t {threads} -R '{params.rg}' {input.ref[0]} {input.r1} {input.r2} "
+        "| samtools sort -@ 4 -o {output} -) 2> {log}"
+
+
+rule mark_duplicates:
+    input:
+        rules.bwa_mem.output,
+    output:
+        bam=f"{OUT}/bam/{{sample}}.markdup.bam",
+        bai=f"{OUT}/bam/{{sample}}.markdup.bai",
+        metrics=f"{OUT}/qc/{{sample}}.markdup_metrics.txt",
+    resources:
+        mem_mb=16000,
+    log:
+        f"{OUT}/logs/markdup/{{sample}}.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "gatk --java-options '-Xmx{resources.mem_mb}m' MarkDuplicates -I {input} -O {output.bam} "
+        "-M {output.metrics} --CREATE_INDEX true 2> {log}"
+
+
+rule recalibrate:
+    input:
+        bam=rules.mark_duplicates.output.bam,
+        ref=REF_FILES,
+        known=KNOWN,
+    output:
+        table=f"{OUT}/qc/{{sample}}.recal.table",
+        bam=f"{OUT}/bam/{{sample}}.recal.bam",
+        bai=f"{OUT}/bam/{{sample}}.recal.bai",
+    params:
+        known=" ".join(f"--known-sites {k}" for k in KNOWN),
+    log:
+        f"{OUT}/logs/bqsr/{{sample}}.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        """
+        gatk BaseRecalibrator -R {input.ref[0]} -I {input.bam} {params.known} -O {output.table} 2> {log}
+        gatk ApplyBQSR -R {input.ref[0]} -I {input.bam} --bqsr-recal-file {output.table} -O {output.bam} 2>> {log}
+        """
+
+
+rule haplotypecaller:
+    input:
+        bam=FINAL_BAM,
+        ref=REF_FILES,
+    output:
+        multiext(f"{OUT}/gvcf/{{sample}}/{{contig}}.g.vcf.gz", "", ".tbi"),
+    threads: 4
+    resources:
+        mem_mb=8000,
+    log:
+        f"{OUT}/logs/haplotypecaller/{{sample}}.{{contig}}.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "gatk --java-options '-Xmx{resources.mem_mb}m' HaplotypeCaller -R {input.ref[0]} -I {input.bam} "
+        "-L {wildcards.contig} -ERC GVCF --native-pair-hmm-threads {threads} -O {output[0]} 2> {log}"
+
+
+rule joint_genotype:
+    input:
+        gvcfs=expand(f"{OUT}/gvcf/{{sample}}/{{{{contig}}}}.g.vcf.gz", sample=SAMPLES),
+        ref=REF_FILES,
+    output:
+        temp(multiext(f"{OUT}/variants/by_contig/{{contig}}.vcf.gz", "", ".tbi")),
+    params:
+        gvcfs=lambda w, input: " ".join(f"-V {g}" for g in input.gvcfs),
+    log:
+        f"{OUT}/logs/genotype/{{contig}}.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        """
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        gatk CombineGVCFs -R {input.ref[0]} {params.gvcfs} -O $tmp/combined.g.vcf.gz 2> {log}
+        gatk GenotypeGVCFs -R {input.ref[0]} -V $tmp/combined.g.vcf.gz -O {output[0]} 2>> {log}
+        """
+
+
+rule gather_contigs:
+    input:
+        expand(f"{OUT}/variants/by_contig/{{contig}}.vcf.gz", contig=CONTIGS),
+    output:
+        multiext(f"{OUT}/variants/cohort.vcf.gz", "", ".tbi"),
+    params:
+        vcfs=lambda w, input: " ".join(f"-I {v}" for v in input),
+    log:
+        f"{OUT}/logs/gather.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "gatk MergeVcfs {params.vcfs} -O {output[0]} 2> {log}"
+
+
+
+rule filter_kind:
+    """GATK's recommended hard filters. Prefer VQSR for 30 or more exomes, or whole genomes."""
+    input:
+        vcf=f"{OUT}/variants/cohort.vcf.gz",
+        ref=REF_FILES,
+    output:
+        temp(multiext(f"{OUT}/variants/cohort.{{kind}}.vcf.gz", "", ".tbi")),
+    params:
+        select=lambda w: "SNP" if w.kind == "SNP" else "INDEL -select-type MIXED",
+        filters=lambda w: (
+            "--filter-expression 'QD < 2.0' --filter-name QD2 "
+            "--filter-expression 'FS > 60.0' --filter-name FS60 "
+            "--filter-expression 'SOR > 3.0' --filter-name SOR3 "
+            "--filter-expression 'MQ < 40.0' --filter-name MQ40 "
+            "--filter-expression 'MQRankSum < -12.5' --filter-name MQRankSum-12.5 "
+            "--filter-expression 'ReadPosRankSum < -8.0' --filter-name ReadPosRankSum-8"
+            if w.kind == "SNP" else
+            "--filter-expression 'QD < 2.0' --filter-name QD2 "
+            "--filter-expression 'FS > 200.0' --filter-name FS200 "
+            "--filter-expression 'ReadPosRankSum < -20.0' --filter-name ReadPosRankSum-20"
+        ),
+    log:
+        f"{OUT}/logs/filter/{{kind}}.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        """
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        gatk SelectVariants -R {input.ref[0]} -V {input.vcf} -select-type {params.select} -O $tmp/raw.vcf.gz 2> {log}
+        gatk VariantFiltration -R {input.ref[0]} -V $tmp/raw.vcf.gz {params.filters} -O {output[0]} 2>> {log}
+        """
+
+
+rule merge_filtered:
+    input:
+        expand(f"{OUT}/variants/cohort.{{kind}}.vcf.gz", kind=["SNP", "INDEL"]),
+    output:
+        multiext(f"{OUT}/variants/cohort.filtered.vcf.gz", "", ".tbi"),
+    log:
+        f"{OUT}/logs/merge_filtered.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "gatk MergeVcfs -I {input[0]} -I {input[1]} -O {output[0]} 2> {log}"
+
+
+rule variant_stats:
+    input:
+        vcf=rules.merge_filtered.output[0],
+        ref=REF_FILES,
+    output:
+        f"{OUT}/qc/cohort.bcftools_stats.txt",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "bcftools stats -f PASS,. -s - -F {input.ref[0]} {input.vcf} > {output}"
+
+
+rule flagstat:
+    input:
+        rules.mark_duplicates.output.bam,
+    output:
+        f"{OUT}/qc/{{sample}}.flagstat.txt",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "samtools flagstat {input} > {output}"
+
+
+rule coverage:
+    input:
+        bam=rules.mark_duplicates.output.bam,
+        bai=rules.mark_duplicates.output.bai,
+    output:
+        f"{OUT}/qc/{{sample}}.mosdepth.summary.txt",
+        f"{OUT}/qc/{{sample}}.mosdepth.global.dist.txt",
+    params:
+        prefix=f"{OUT}/qc/{{sample}}",
+    threads: 4
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "mosdepth -t {threads} --no-per-base --fast-mode --by 1000 {params.prefix} {input.bam}"
+
+
+rule multiqc:
+    input:
+        expand(rules.fastp.output.json, sample=SAMPLES),
+        expand(rules.mark_duplicates.output.metrics, sample=SAMPLES),
+        expand(rules.flagstat.output, sample=SAMPLES),
+        expand(rules.coverage.output, sample=SAMPLES),
+        rules.variant_stats.output,
+    output:
+        f"{OUT}/multiqc/multiqc_report.html",
+    log:
+        f"{OUT}/logs/multiqc.log",
+    conda:
+        "envs/multiqc.yaml"
+    shell:
+        "multiqc --force -o $(dirname {output}) -n $(basename {output}) {input} 2> {log}"
