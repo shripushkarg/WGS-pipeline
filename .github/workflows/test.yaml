@@ -1,0 +1,23 @@
+name: test
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  simulated-data:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          channels: conda-forge,bioconda
+          channel-priority: strict
+      - run: conda install -y "snakemake>=8" pandas bcftools
+      - run: python tests/make_toy_data.py toy
+      - run: snakemake -s workflow/Snakefile --configfile toy/config.yaml --cores 2 --software-deployment-method conda --set-resources mark_duplicates:mem_mb=3000 haplotypecaller:mem_mb=3000
+      - run: python tests/make_toy_data.py toy --check
